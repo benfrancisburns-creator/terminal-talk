@@ -21691,6 +21691,124 @@ describe('SESSION RECAP — IPC handlers', () => {
   });
 });
 
+// 2026-11-23: audiodg.exe kept ~6-7 kernel handles per OS audio
+// stream cycle (66k handles, 5.5 GB paged pool after four days). The fix
+// routes the <audio> element through ONE persistent AudioContext built on
+// first play, so clips stop creating and destroying OS streams.
+describe('AUDIODG LEAK — persistent output graph', () => {
+  const { AudioPlayer } = require(path.join(__dirname, '..', 'app', 'lib', 'audio-player.js'));
+  const clipPaths = require(path.join(__dirname, '..', 'app', 'lib', 'clip-paths.js'));
+  function fakeEl() {
+    return {
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      addEventListener() {}, removeEventListener() {},
+      setAttribute() {}, removeAttribute() {}, appendChild() {},
+      getBoundingClientRect: () => ({ left: 0, width: 200, top: 0, bottom: 10, right: 200 }),
+      value: '0', max: '1000', textContent: '',
+    };
+  }
+  function fakeAudio() {
+    const a = {
+      src: '', currentTime: 0, duration: NaN, playbackRate: 1, paused: true, ended: false, readyState: 0, volume: 1,
+      play: () => Promise.resolve().then(() => { a.paused = false; }),
+      pause: () => { a.paused = true; },
+      addEventListener() {}, removeEventListener() {},
+    };
+    return a;
+  }
+  function fakeCtxFactory(log, opts = {}) {
+    return () => {
+      log.created++;
+      if (opts.returnNull) return null;
+      const ctx = {
+        state: opts.startSuspended ? 'suspended' : 'running',
+        currentTime: 0,
+        destination: { id: 'dest' },
+        createMediaElementSource(el) {
+          log.sources.push(el);
+          if (opts.throwOnSource) throw new Error('already connected');
+          return { connect(to) { log.connected.push(to); return to; } };
+        },
+        resume() { log.resumed++; ctx.state = 'running'; return Promise.resolve(); },
+        close() { log.closed++; return Promise.resolve(); },
+        createOscillator() { return { type: '', frequency: { value: 0 }, connect(n) { return n; }, start() {}, stop() {} }; },
+        createGain() { return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {} }, connect(n) { return n; } }; },
+      };
+      return ctx;
+    };
+  }
+  function makePlayer(queue, log, opts) {
+    const audio = fakeAudio();
+    const errors = [];
+    const player = new AudioPlayer({
+      audio,
+      playPauseBtn: fakeEl(), playIcon: fakeEl(), pauseIcon: fakeEl(), back10Btn: fakeEl(), fwd10Btn: fakeEl(),
+      scrubber: fakeEl(), scrubberWrap: fakeEl(), scrubberMascot: fakeEl(), scrubberJarvis: fakeEl(), timeEl: fakeEl(),
+      getPlaybackSpeed: () => 1, getAutoContinueAfterClick: () => true,
+      getQueue: () => queue, getHeardPaths: () => new Set(),
+      markPlayed() {}, markHeard() {}, markManualPlayed() {}, removePending() {},
+      fmt: (s) => String(s), fileUrl: (p) => `file://${p}`,
+      isPathSessionMuted: () => false, isPathSessionStale: () => false,
+      clipPaths, randomVerb: () => 'x', setDynamicStyle() {},
+      onPlayStart() {}, onClipEnded() {}, onPlayNextPending() {}, onRenderDots() {}, onRecapEnd() {},
+      audioContextFactory: fakeCtxFactory(log, opts),
+    });
+    player._handlePlayError = (p, e) => errors.push(String(e && e.message));
+    player.mount();
+    return { player, audio, errors };
+  }
+  const A = '/q/20261123T100000000-0001-abcdef12.mp3';
+  const B = '/q/20261123T100000010-0002-abcdef12.mp3';
+  const queue = () => [{ path: B, mtime: 2 }, { path: A, mtime: 1 }];
+  const newLog = () => ({ created: 0, sources: [], connected: [], resumed: 0, closed: 0 });
+
+  it('builds ONE AudioContext + one MediaElementSource across many clips, connected to the destination', () => {
+    const log = newLog();
+    const { player, audio } = makePlayer(queue(), log);
+    for (let i = 0; i < 5; i++) { assertTruthy(player.playPath(i % 2 ? B : A, true, true)); audio.src = ''; }
+    assertEqual(log.created, 1);
+    assertEqual(log.sources.length, 1);
+    assertTruthy(log.sources[0] === audio);
+    assertEqual(log.connected.length, 1);
+    assertEqual(log.connected[0].id, 'dest');
+    assertEqual(log.closed, 0);
+  });
+
+  it('resumes a suspended shared context before playing', () => {
+    const log = newLog();
+    const { player } = makePlayer(queue(), log, { startSuspended: true });
+    player.playPath(A, true, true);
+    assertEqual(log.resumed, 1);
+  });
+
+  it('toggle tones reuse the shared context and never close it', () => {
+    const log = newLog();
+    const { player } = makePlayer(queue(), log);
+    player.playPath(A, true, true);
+    player.playToggleTone(true);
+    player.playToggleTone(false);
+    assertEqual(log.created, 1);
+    assertEqual(log.closed, 0);
+  });
+
+  it('falls back to direct element output (once) when the graph cannot be built', () => {
+    const log = newLog();
+    const { player, errors } = makePlayer(queue(), log, { throwOnSource: true });
+    assertTruthy(player.playPath(A, true, true));
+    assertTruthy(player.playPath(B, true, true));
+    assertEqual(log.created, 1);
+    assertEqual(errors.length, 1);
+  });
+
+  it('a host with no AudioContext (factory returns null) still plays and never retries', () => {
+    const log = newLog();
+    const { player } = makePlayer(queue(), log, { returnNull: true });
+    assertTruthy(player.playPath(A, true, true));
+    assertTruthy(player.playPath(B, true, true));
+    assertEqual(log.created, 1);
+  });
+});
+
 describe('SESSION RECAP — AudioPlayer playlist', () => {
   const { AudioPlayer } = require(path.join(__dirname, '..', 'app', 'lib', 'audio-player.js'));
   const clipPaths = require(path.join(__dirname, '..', 'app', 'lib', 'clip-paths.js'));

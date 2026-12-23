@@ -126,6 +126,21 @@
         return Ctor ? new Ctor() : null;
       });
 
+      // Persistent output graph (2026-11-23, Windows audiodg handle leak).
+      // Without it, every clip makes Chromium open and then tear down a
+      // fresh OS audio output stream (src = clip, play, then src = '').
+      // Windows' audio engine (audiodg.exe) kept ~6-7 kernel handles per
+      // stream cycle and never freed them: 66k handles and a 5.5 GB kernel
+      // paged pool after four days of narration. Routing the <audio> element through
+      // ONE AudioContext created on first play keeps a single long-lived
+      // OS stream for the app's lifetime; measured in TT's Electron 41
+      // runtime: 20 clips +132 handles direct vs +10 through the graph,
+      // and the file:// clip stays audible (not CORS-tainted). Built
+      // lazily so tests and non-browser hosts are untouched; any failure
+      // disables it and playback falls back to the element's own output.
+      this._outputGraph = null;           // { ctx, source } once built
+      this._outputGraphDisabled = false;  // set after a failed build
+
       // Instance state (previously renderer module globals).
       this._currentPath = null;
       this._currentIsManual = false;
@@ -171,6 +186,39 @@
       } else {
         console.error('[audio-player]', message);
       }
+    }
+
+    // Build the persistent output graph once (see constructor note), then
+    // make sure the shared context is running before any play(). Called
+    // on every play path; cheap after the first call. Never throws.
+    _ensureOutputGraph() {
+      if (this._outputGraphDisabled || !this._audio) return null;
+      if (!this._outputGraph) {
+        try {
+          const ctx = this._audioContextFactory();
+          if (!ctx || typeof ctx.createMediaElementSource !== 'function') {
+            this._outputGraphDisabled = true;
+            return null;
+          }
+          const source = ctx.createMediaElementSource(this._audio);
+          source.connect(ctx.destination);
+          this._outputGraph = { ctx, source };
+        } catch (e) {
+          // e.g. the element was already captured by another context.
+          // Fall back to direct element output for the rest of the run.
+          this._outputGraphDisabled = true;
+          this._handlePlayError(this._currentPath, e);
+          return null;
+        }
+      }
+      const { ctx } = this._outputGraph;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          const r = ctx.resume();
+          if (r && typeof r.catch === 'function') r.catch(() => {});
+        } catch {}
+      }
+      return ctx;
     }
 
     // ---- Public API ---------------------------------------------------
@@ -245,6 +293,7 @@
         try {
           const p = this._currentPath;
           this._armPlayStartTimeout(p);
+          this._ensureOutputGraph();
           const r = this._audio.play();
           if (r && typeof r.then === 'function') {
             r.then(() => this._clearPlayStartTimeout(p))
@@ -316,6 +365,7 @@
         }
       };
       this._armPlayStartTimeout(p);
+      this._ensureOutputGraph();
       const playPromise = this._audio.play();
       if (playPromise && typeof playPromise.then === 'function') {
         playPromise
@@ -386,6 +436,7 @@
         this._systemAutoPaused = false;
         const p = this._currentPath;
         this._armPlayStartTimeout(p);
+        this._ensureOutputGraph();
         const r = this._audio.play();
         if (r && typeof r.then === 'function') {
           r.then(() => this._clearPlayStartTimeout(p))
@@ -541,7 +592,11 @@
     // straight to this method.
     playToggleTone(on) {
       try {
-        const ctx = this._audioContextFactory();
+        // Reuse the persistent output context when it exists, so a tone is
+        // not one more OS stream create/destroy cycle (same audiodg leak as
+        // per-clip streams). Only a one-off context is closed afterwards.
+        const shared = this._outputGraph ? this._outputGraph.ctx : null;
+        const ctx = shared || this._audioContextFactory();
         if (!ctx) return;
         const play = (freq, start, duration) => {
           const osc = ctx.createOscillator();
@@ -557,7 +612,7 @@
         };
         if (on) { play(660, 0, 0.12); play(880, 0.1, 0.14); }
         else    { play(880, 0, 0.12); play(440, 0.1, 0.16); }
-        setTimeout(() => ctx.close(), 500);
+        if (!shared) setTimeout(() => ctx.close(), 500);
       } catch {}
     }
 
