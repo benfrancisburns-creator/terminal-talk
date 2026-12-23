@@ -2055,7 +2055,8 @@ const ORPHAN_PY_SCRIPTS = ['wake-word-listener', 'key_helper', 'mic_watcher_mac'
 
 // Military-grade safety net: sweep any orphan python helpers.
 // Matches only python.exe processes whose command line contains one of
-// the listed TT script-name fragments, so nothing unrelated gets killed.
+// the listed TT script-name fragments AND whose parent is not this
+// process, so nothing unrelated — and none of our live children — gets killed.
 // Runs on start, before every spawn, after every stop (belt-and-braces),
 // and on app will-quit (#9 — orphan-python-on-toolbar-exit).
 //
@@ -2098,12 +2099,23 @@ function killOrphanPythonProcs(scriptFragments = ORPHAN_PY_SCRIPTS) {
     // Build a -or chain of CommandLine -like filters. Each fragment
     // hand-validated as alphanum + underscore + hyphen below so the
     // string interpolation can't smuggle PowerShell metachars.
+    //
+    // ORPHAN means "parent gone". Spare our OWN live children
+    // (ParentProcessId == this Electron main pid), exactly as the POSIX
+    // branch above does. Before 2026-10-11 this branch had no parent
+    // check, so the 30-minute watchdog sweep force-killed the live
+    // wake-word listener, both dictation hotkey hooks and the synth
+    // daemon every half hour (exit code 4294967295 in _toolbar.log),
+    // then the respawn re-opened the microphone ~6 s later. On some USB
+    // conference speaker bars that mic release/re-grab flips the bar's
+    // own DSP and is heard as the speaker volume dropping and
+    // recovering. process.pid is a number, so it is safe to inline.
     const orChain = safe.map((s) => `$_.CommandLine -like '*${s}*'`).join(' -or ');
-    const psCmd = `Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { ${orChain} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    const psCmd = `Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { ($_.ParentProcessId -ne ${process.pid}) -and (${orChain}) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
     execFileSync(POWERSHELL_EXE, ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
       windowsHide: true, timeout: 5000, stdio: 'ignore'
     });
-    diag(`orphan python sweep ok — fragments=[${safe.join(',')}]`);
+    diag(`orphan python sweep ok — fragments=[${safe.join(',')}] spared-children-of=${process.pid}`);
   } catch (e) {
     diag(`orphan python sweep failed: ${e.message}`);
   }
