@@ -139,6 +139,11 @@ function readRegistry() {
   } catch { return {}; }
 }
 
+// Bound the test process separately from the app's own timeouts.
+// A cold Windows PowerShell start plus process discovery can exceed
+// 20 seconds. Report a spawn failure before parsing missing output.
+const WINDOWS_TEST_MS = 60000;
+
 function runStatusline(sessionId, fakePid = null) {
   // fakePid overrides the real ParentProcessId Claude-Code-CLI detection.
   // Real terminals have distinct pids; the test runner spawns all PS
@@ -153,10 +158,11 @@ function runStatusline(sessionId, fakePid = null) {
     {
       input: JSON.stringify({ session_id: sessionId }),
       encoding: 'utf8',
-      timeout: 10000,
+      timeout: WINDOWS_TEST_MS,
       env,
     }
   );
+  if (result.error) throw result.error;
   return { stdout: result.stdout && result.stdout.trim(), stderr: result.stderr, code: result.status };
 }
 
@@ -178,9 +184,10 @@ function runPowershellBody(scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody + '\r\n', 'utf8');
   const result = spawnSync('powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-    { encoding: 'utf8', timeout: 20000 }
+    { encoding: 'utf8', timeout: WINDOWS_TEST_MS }
   );
   try { fs.unlinkSync(scriptPath); } catch {}
+  if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`powershell exit ${result.status}: ${result.stderr || result.stdout}`);
   }
@@ -789,8 +796,9 @@ describe('MARK-WORKING HOOK (UserPromptSubmit)', () => {
     const env = { ...process.env, USERPROFILE: tempHome };
     const result = spawnSync('powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', hookPath],
-      { input: stdin, encoding: 'utf8', timeout: 10000, env }
+      { input: stdin, encoding: 'utf8', timeout: WINDOWS_TEST_MS, env }
     );
+    if (result.error) throw result.error;
     return { stdout: result.stdout, stderr: result.stderr, code: result.status };
   }
 
@@ -2298,7 +2306,7 @@ describe('PS ↔ JS REGISTRY LOCK CROSS-COMPAT', () => {
 
   const runPs = (script) => {
     const r = spawnSync('powershell.exe', [...PS_ARGS, script],
-      { encoding: 'utf8', timeout: 10000 });
+      { encoding: 'utf8', timeout: WINDOWS_TEST_MS });
     if (r.error) throw new Error(`powershell spawn failed: ${r.error.message}`);
     if (r.stderr && r.stderr.trim()) {
       throw new Error(`powershell stderr: ${r.stderr.trim()}`);
@@ -7294,7 +7302,7 @@ describe('PS SESSION-IDENTITY BEHAVIOUR', () => {
     fs.writeFileSync(scriptPath, script, 'utf8');
     const r = spawnSync('powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      { encoding: 'utf8', timeout: 20000 }
+      { encoding: 'utf8', timeout: WINDOWS_TEST_MS }
     );
     try { fs.unlinkSync(scriptPath); } catch {}
     if (r.status !== 0) {
@@ -7759,7 +7767,7 @@ describe('PS SESSION-IDENTITY BEHAVIOUR', () => {
     fs.writeFileSync(scriptPath, script, 'utf8');
     const r = spawnSync('powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      { encoding: 'utf8', timeout: 20000 }
+      { encoding: 'utf8', timeout: WINDOWS_TEST_MS }
     );
     try { fs.unlinkSync(scriptPath); } catch {}
     if (r.status !== 0) {
@@ -8015,7 +8023,7 @@ describe('PS Get-StableClaudePid PARENT-WALK', () => {
     fs.writeFileSync(scriptPath, script, 'utf8');
     const r = spawnSync('powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      { encoding: 'utf8', timeout: 20000 }
+      { encoding: 'utf8', timeout: WINDOWS_TEST_MS }
     );
     try { fs.unlinkSync(scriptPath); } catch {}
     if (r.status !== 0) {
@@ -18094,7 +18102,7 @@ describe('VOICE COMMAND (Phase 1)', () => {
       const synth = spawnSync('powershell.exe', [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File',
         scriptPath, wavPath, text,
-      ], { encoding: 'utf8', timeout: 20000 });
+      ], { encoding: 'utf8', timeout: WINDOWS_TEST_MS });
       const exists = fs.existsSync(wavPath);
       const size = exists ? fs.statSync(wavPath).size : 0;
       if (synth.status !== 0 || !/\bSYNTH_OK\b/.test(synth.stdout || '') || size <= 44) {
@@ -18164,7 +18172,8 @@ describe('VOICE COMMAND (Phase 1)', () => {
       const r = spawnSync('powershell.exe', [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
         recognizerPath, wavPath,
-      ], { encoding: 'utf8', timeout: 15000 });
+      ], { encoding: 'utf8', timeout: WINDOWS_TEST_MS });
+      if (r.error) throw r.error;
       if (r.status !== 0) {
         throw new Error(`recognizer rc=${r.status}; stderr=${r.stderr}`);
       }
@@ -18192,7 +18201,8 @@ describe('VOICE COMMAND (Phase 1)', () => {
       const r = spawnSync('powershell.exe', [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
         recognizerPath, wavPath,
-      ], { encoding: 'utf8', timeout: 15000 });
+      ], { encoding: 'utf8', timeout: WINDOWS_TEST_MS });
+      if (r.error) throw r.error;
       if (r.status !== 0) {
         throw new Error(`recognizer rc=${r.status}; stderr=${r.stderr}`);
       }
