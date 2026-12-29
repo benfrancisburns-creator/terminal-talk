@@ -218,7 +218,7 @@
       if (this._outputGraphDisabled || !this._audio) return null;
       if (!this._outputGraph) {
         if (!this._graphCtx) {
-          let made = null;
+          let made;
           try {
             made = this._audioContextFactory();
           } catch (e) {
