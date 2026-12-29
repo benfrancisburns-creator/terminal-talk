@@ -75,6 +75,18 @@ All notable changes to Terminal Talk are recorded here. Format follows [Keep a C
 
 ### Fixed
 
+- **Windows watchdog sweep no longer kills Terminal Talk's own live Python
+  helpers.** `killOrphanPythonProcs()` on Windows matched every `python.exe`
+  whose command line named a TT script, with no parent check (the POSIX
+  branch already skipped children of the running main process). Every
+  30-minute watchdog sweep therefore force-killed the live wake-word
+  listener, both dictation hotkey hooks and the synth daemon
+  (`… exited code=4294967295` at :02/:32 in `_toolbar.log`) and respawned
+  them ~6 s later. On some USB conference speaker bars the mic
+  release/re-grab flips the bar's DSP and is heard as the speaker volume
+  dropping and recovering; dictation hotkeys were also dead for those
+  seconds. The sweep now excludes `ParentProcessId == process.pid` and logs
+  `spared-children-of=<pid>`. 2026-10-11.
 - **`install.ps1` no longer writes a UTF-8 BOM into config files.** Under
   Windows PowerShell 5.1, `Set-Content -Encoding utf8` prepends a byte-order
   mark, so the installer left `~/.claude/settings.json`, Codex's `hooks.json`

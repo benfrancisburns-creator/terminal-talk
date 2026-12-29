@@ -22433,6 +22433,21 @@ describe('EXTRACTED MODULES — tts-calls / active-session / capture-selection /
   });
 });
 
+describe('WATCHDOG — the Windows orphan sweep spares our own live helpers', () => {
+  it('killOrphanPythonProcs filters out children of this process before stopping python helpers', () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'app', 'main.js'), 'utf8');
+    const body = main.match(/function killOrphanPythonProcs\(scriptFragments = ORPHAN_PY_SCRIPTS\) \{[\s\S]*?\n\}/);
+    assertTruthy(body, 'killOrphanPythonProcs must exist in main.js');
+    const ps = body[0].match(/const psCmd = `([^`]*)`/);
+    assertTruthy(ps, 'the Windows branch must build its PowerShell command in psCmd');
+    // An orphan is a helper whose parent is gone: our own live children
+    // (ParentProcessId == process.pid) must never match the Stop-Process filter.
+    assertTruthy(/Where-Object \{ \(\$_\.ParentProcessId -ne \$\{process\.pid\}\) -and \(\$\{orChain\}\) \}/.test(ps[1]),
+      'the Where-Object filter must require ParentProcessId -ne process.pid AND a TT script fragment');
+    assertTruthy(ps[1].indexOf('ParentProcessId') < ps[1].indexOf('Stop-Process'), 'the parent check must come before Stop-Process');
+  });
+});
+
 Promise.all(pendingTests).then(() => {
   console.log('\n----------------------------------------');
   console.log(`Tests: ${pass} passed, ${fail} failed`);
