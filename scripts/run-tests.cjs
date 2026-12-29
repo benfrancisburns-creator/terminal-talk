@@ -786,7 +786,9 @@ describe('MARK-WORKING HOOK (UserPromptSubmit)', () => {
   const hookPath = path.join(__dirname, '..', 'hooks', 'mark-working.ps1');
 
   function runMarkWorking(stdin, tempHome) {
-    const env = { ...process.env, USERPROFILE: tempHome };
+    // The hook stops at once when the toolbar is closed. The test setting
+    // stands in for a running toolbar so the rest of the hook is exercised.
+    const env = { ...process.env, USERPROFILE: tempHome, TT_FORCE_TOOLBAR_ALIVE: '1' };
     const result = spawnSync('powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', hookPath],
       { input: stdin, encoding: 'utf8', timeout: 10000, env }
@@ -909,6 +911,39 @@ describe('MARK-WORKING HOOK (UserPromptSubmit)', () => {
         'Unix-style /c/... must be normalised so the sessionId is extracted correctly');
     } finally { home.cleanup(); }
   });
+});
+
+describe('HOOK EARLY EXIT — no speech work while the toolbar is closed', () => {
+  const HOOKS = ['mark-working', 'speak-on-tool', 'speak-response'];
+  const GUARD = "if ($env:TT_FORCE_TOOLBAR_ALIVE -ne '1' -and -not (Get-Process -Name 'terminal-talk' -ErrorAction SilentlyContinue)) { exit 0 }";
+
+  for (const name of HOOKS) {
+    it(`${name}.ps1 checks for the toolbar before its first other statement`, () => {
+      const src = fs.readFileSync(path.join(__dirname, '..', 'hooks', `${name}.ps1`), 'utf8').replace(/^\uFEFF/, '');
+      const first = src.split(/\r?\n/).find((line) => line.trim() && !line.trim().startsWith('#'));
+      assertEqual(first, GUARD, `${name}.ps1 must exit before reading stdin or doing any other work`);
+    });
+  }
+
+  // The real case needs Windows with the toolbar closed, as on a CI runner.
+  const toolbarOpen = process.platform === 'win32'
+    && /terminal-talk/i.test(String(spawnSync('tasklist.exe', ['/FI', 'IMAGENAME eq terminal-talk.exe'], { encoding: 'utf8' }).stdout));
+  if (process.platform === 'win32' && !toolbarOpen) {
+    it('mark-working.ps1 writes nothing while the toolbar is closed', () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-early-exit-'));
+      try {
+        const env = { ...process.env, USERPROFILE: home };
+        delete env.TT_FORCE_TOOLBAR_ALIVE;
+        const r = spawnSync('powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, '..', 'hooks', 'mark-working.ps1')],
+          { input: JSON.stringify({ transcript_path: 'C:\\fake\\aabbccdd-1234-5678-9abc-def012345678.jsonl' }), encoding: 'utf8', timeout: 60000, env });
+        if (r.error) throw r.error;
+        assertEqual(r.status, 0, `stderr=${r.stderr}`);
+        // Windows PowerShell makes its own AppData folder in a new home.
+        assertFalsy(fs.existsSync(path.join(home, '.terminal-talk')), 'a closed toolbar must leave no Terminal Talk files');
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    });
+  }
 });
 
 // =============================================================================

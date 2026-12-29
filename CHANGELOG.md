@@ -82,6 +82,10 @@ All notable changes to Terminal Talk are recorded here. Format follows [Keep a C
   strict readers (Python `json`, `jq`, Codex's Rust parsers) do not. Every
   config write now goes through a `Write-Utf8NoBom` helper, and a contract
   test forbids `Set-Content`/`Out-File -Encoding utf8` in the installer.
+- **Hooks do no speech work while the toolbar is closed.** `mark-working.ps1`,
+  `speak-on-tool.ps1` and `speak-response.ps1` now stop at once when
+  `terminal-talk` isn't running, before reading their input or looking up
+  processes. `TT_FORCE_TOOLBAR_ALIVE=1` turns the early exit off for tests.
 - **Flaky CI test "auto-registers Codex Desktop rollout sessions on the
   first user prompt".** The Codex watcher treats a rollout whose creation
   time is at or before its boot timestamp as pre-existing and skips its
