@@ -6,13 +6,9 @@
 # post-wake. Separated into PS because System.Speech.Recognition is a
 # .NET / Windows-only API and Python bindings are brittle.
 #
-# Grammar is built in code (Choices + GrammarBuilder) rather than loaded
-# from SRGS XML because XML grammars carry an xml:lang which must match
-# the installed recognizer's culture exactly. A UK Windows box only
-# ships the en-GB recognizer; an en-US SRGS grammar would throw
-# "language for the grammar does not match the language of the
-# speech recognizer." Programmatic grammars have no xml:lang binding —
-# they work on whichever English recognizer the box has.
+# The command vocabulary is English. Windows can use a different UI
+# language from the installed speech recognizer, even on an English
+# system. The grammar must use the exact culture of the chosen engine.
 #
 # Keep this vocab in lock-step with ../scripts/run-tests.cjs
 # VOICE_COMMAND_ALLOWED + main.js VOICE_COMMAND_ALLOWED. If you add a
@@ -54,22 +50,33 @@ $phraseToAction = @{
     'finish dictation' = 'dictation_stop'
 }
 
+$recognizer = $null
 try {
     Add-Type -AssemblyName System.Speech
 
-    # Build the grammar programmatically — no SRGS XML, no culture binding.
+    # Prefer the local English variant. If only another variant is
+    # installed, use that engine and its language for every phrase.
+    $english = @([System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
+        Where-Object { $_.Culture.TwoLetterISOLanguageName -eq 'en' })
+    if ($english.Count -eq 0) { throw 'An English speech recognizer is required for voice commands.' }
+    $chosen = $english[0]
+    foreach ($engine in $english) {
+        if ($engine.Culture.Name -eq [cultureinfo]::CurrentUICulture.Name) {
+            $chosen = $engine
+            break
+        }
+    }
+    $recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new($chosen)
+
     $choices = New-Object System.Speech.Recognition.Choices
     foreach ($phrase in $phraseToAction.Keys) {
         $choices.Add([string]$phrase)
     }
     $builder = New-Object System.Speech.Recognition.GrammarBuilder
+    $builder.Culture = $chosen.Culture
     $builder.Append($choices)
     $grammar = New-Object System.Speech.Recognition.Grammar $builder
 
-    # Default ctor picks whatever English recognizer the OS has. On a UK
-    # box that's en-GB; on a US box that's en-US. Both work with this
-    # XML-less grammar.
-    $recognizer = New-Object System.Speech.Recognition.SpeechRecognitionEngine
     $recognizer.LoadGrammar($grammar)
     $recognizer.SetInputToWaveFile($WavPath)
 
