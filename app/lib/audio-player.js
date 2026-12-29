@@ -126,6 +126,25 @@
         return Ctor ? new Ctor() : null;
       });
 
+      // Persistent output graph (2026-11-23, Windows audiodg handle leak).
+      // Without it, every clip makes Chromium open and then tear down a
+      // fresh OS audio output stream (src = clip, play, then src = '').
+      // Windows' audio engine (audiodg.exe) kept ~6-7 kernel handles per
+      // stream cycle and never freed them: 66k handles and a 5.5 GB kernel
+      // paged pool after four days of narration. Routing the <audio> element through
+      // ONE AudioContext created on first play keeps a single long-lived
+      // OS stream for the app's lifetime; measured in TT's Electron 41
+      // runtime: 20 clips +132 handles direct vs +10 through the graph,
+      // and the file:// clip stays audible (not CORS-tainted). Built
+      // lazily so tests and non-browser hosts are untouched; any failure
+      // before the element is captured disables it and playback falls back
+      // to the element's own output.
+      this._outputGraph = null;           // { ctx, source } once built
+      this._outputGraphDisabled = false;  // set after a failed build
+      this._graphCtx = null;              // context made, element not yet captured
+      this._graphStarting = false;        // first resume of _graphCtx in flight
+      this._graphResuming = false;        // resume of the built graph in flight
+
       // Instance state (previously renderer module globals).
       this._currentPath = null;
       this._currentIsManual = false;
@@ -171,6 +190,122 @@
       } else {
         console.error('[audio-player]', message);
       }
+    }
+
+    // Close a context that the output graph will not use, so it keeps no
+    // OS audio stream open. Never throws.
+    _closeUnusedContext(ctx) {
+      if (!ctx || typeof ctx.close !== 'function') return;
+      try {
+        const r = ctx.close();
+        if (r && typeof r.catch === 'function') r.catch(() => {});
+      } catch {}
+    }
+
+    // Build the persistent output graph once (see constructor note), then
+    // make sure the shared context is running before any play(). Called
+    // on every play path; cheap after the first call. Never throws.
+    //
+    // Order matters. An element can be captured by only one
+    // MediaElementAudioSourceNode and no API releases it, so once captured
+    // its sound reaches the speakers only through this context. The element
+    // is therefore captured only into a context that is already running:
+    // a new context that starts suspended is resumed first, this clip plays
+    // through the element's own output, and the graph is built at the next
+    // play. If that first resume is refused, the context is closed, the
+    // error is logged and playback stays on the element's own output.
+    _ensureOutputGraph() {
+      if (this._outputGraphDisabled || !this._audio) return null;
+      if (!this._outputGraph) {
+        if (!this._graphCtx) {
+          let made;
+          try {
+            made = this._audioContextFactory();
+          } catch (e) {
+            this._outputGraphDisabled = true;
+            this._handlePlayError(this._currentPath, e);
+            return null;
+          }
+          if (!made || typeof made.createMediaElementSource !== 'function') {
+            this._outputGraphDisabled = true;
+            this._closeUnusedContext(made);
+            return null;
+          }
+          this._graphCtx = made;
+        }
+        const ctx = this._graphCtx;
+        if (ctx.state !== 'running') {
+          this._startGraphContext(ctx);
+          return null;
+        }
+        try {
+          const source = ctx.createMediaElementSource(this._audio);
+          // connect() to this context's own destination with the default
+          // indices cannot throw: the Web Audio spec throws only for a node
+          // of another context (InvalidAccessError) or an index out of range
+          // (IndexSizeError). If it ever did, the element would already be
+          // captured by a graph that reaches no speaker; the catch below
+          // closes that context and logs the error.
+          source.connect(ctx.destination);
+          this._outputGraph = { ctx, source };
+          this._graphCtx = null;
+        } catch (e) {
+          // e.g. the element was already captured by another context.
+          // Fall back to direct element output for the rest of the run,
+          // and close the context this attempt made so no stream stays open.
+          this._outputGraphDisabled = true;
+          this._graphCtx = null;
+          this._closeUnusedContext(ctx);
+          this._handlePlayError(this._currentPath, e);
+          return null;
+        }
+        return ctx;
+      }
+      const { ctx } = this._outputGraph;
+      if (ctx.state === 'suspended') this._resumeOutputGraph(ctx);
+      return ctx;
+    }
+
+    // First resume of a new context, before the element is captured. A
+    // refusal is the one point where falling back is still possible:
+    // close the context, log it, and keep the element's own output.
+    _startGraphContext(ctx) {
+      if (this._graphStarting) return;
+      const refused = (e) => {
+        this._graphStarting = false;
+        this._outputGraphDisabled = true;
+        this._graphCtx = null;
+        this._closeUnusedContext(ctx);
+        const detail = e && e.message ? e.message : String(e);
+        this._handlePlayError(this._currentPath, new Error(`audio output did not start, playing directly instead: ${detail}`));
+      };
+      if (typeof ctx.resume !== 'function') { refused(new Error('no resume()')); return; }
+      this._graphStarting = true;
+      try {
+        const r = ctx.resume();
+        if (r && typeof r.then === 'function') r.then(() => { this._graphStarting = false; }, refused);
+        else this._graphStarting = false;
+      } catch (e) { refused(e); }
+    }
+
+    // Resume the built graph. With autoplay allowed (main.js) a running
+    // context is suspended only if something calls suspend(), which this
+    // player never does, so this is defensive. A refusal is logged; the
+    // element cannot go back to its own output (see _ensureOutputGraph),
+    // so the next play tries the resume again.
+    _resumeOutputGraph(ctx) {
+      if (this._graphResuming || typeof ctx.resume !== 'function') return;
+      const refused = (e) => {
+        this._graphResuming = false;
+        const detail = e && e.message ? e.message : String(e);
+        this._handlePlayError(this._currentPath, new Error(`audio output could not resume: ${detail}`));
+      };
+      this._graphResuming = true;
+      try {
+        const r = ctx.resume();
+        if (r && typeof r.then === 'function') r.then(() => { this._graphResuming = false; }, refused);
+        else this._graphResuming = false;
+      } catch (e) { refused(e); }
     }
 
     // ---- Public API ---------------------------------------------------
@@ -245,6 +380,7 @@
         try {
           const p = this._currentPath;
           this._armPlayStartTimeout(p);
+          this._ensureOutputGraph();
           const r = this._audio.play();
           if (r && typeof r.then === 'function') {
             r.then(() => this._clearPlayStartTimeout(p))
@@ -316,6 +452,7 @@
         }
       };
       this._armPlayStartTimeout(p);
+      this._ensureOutputGraph();
       const playPromise = this._audio.play();
       if (playPromise && typeof playPromise.then === 'function') {
         playPromise
@@ -386,6 +523,7 @@
         this._systemAutoPaused = false;
         const p = this._currentPath;
         this._armPlayStartTimeout(p);
+        this._ensureOutputGraph();
         const r = this._audio.play();
         if (r && typeof r.then === 'function') {
           r.then(() => this._clearPlayStartTimeout(p))
@@ -541,7 +679,11 @@
     // straight to this method.
     playToggleTone(on) {
       try {
-        const ctx = this._audioContextFactory();
+        // Reuse the persistent output context when it exists, so a tone is
+        // not one more OS stream create/destroy cycle (same audiodg leak as
+        // per-clip streams). Only a one-off context is closed afterwards.
+        const shared = this._outputGraph ? this._outputGraph.ctx : null;
+        const ctx = shared || this._audioContextFactory();
         if (!ctx) return;
         const play = (freq, start, duration) => {
           const osc = ctx.createOscillator();
@@ -557,7 +699,7 @@
         };
         if (on) { play(660, 0, 0.12); play(880, 0.1, 0.14); }
         else    { play(880, 0, 0.12); play(440, 0.1, 0.16); }
-        setTimeout(() => ctx.close(), 500);
+        if (!shared) setTimeout(() => ctx.close(), 500);
       } catch {}
     }
 
@@ -898,6 +1040,7 @@
             try {
               const p = this._currentPath;
               this._armPlayStartTimeout(p);
+              this._ensureOutputGraph();
               const r = this._audio.play();
               if (r && typeof r.then === 'function') {
                 r.then(() => this._clearPlayStartTimeout(p))
