@@ -1,3 +1,7 @@
+# No speech player means no speech work. Exit before reading an open hook pipe
+# or querying process ancestry; keep normal speech behavior when the toolbar runs.
+if ($env:TT_FORCE_TOOLBAR_ALIVE -ne '1' -and -not (Get-Process -Name 'terminal-talk' -ErrorAction SilentlyContinue)) { exit 0 }
+
 $ErrorActionPreference = 'SilentlyContinue'
 
 # UserPromptSubmit hook. Fires when the user submits a prompt in
